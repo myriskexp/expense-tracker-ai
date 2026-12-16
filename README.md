@@ -1,36 +1,63 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Expense Tracker (EN/ES)
 
-## Getting Started
+A small bilingual (English / Spanish) personal expense tracker. You can add, edit and delete expenses, filter them, see spending by category and by month, and export everything to CSV.
 
-First, run the development server:
+Part of the engineering work in the MyRiskExp portfolio (David Medina Gutiérrez).
+
+**Demo:** https://myriskexp.github.io/expense-tracker-ai/
+
+## What it does
+
+- Records expenses with date, amount, category and description, with input validation.
+- Filters by text, category and date range.
+- Shows total spending, spending for the current month, spending by category and a bar chart of the last 6 months.
+- Exports the expenses to a CSV file.
+- Language selector (EN / ES). The choice is remembered in the browser.
+- Currency is always US dollars (USD), in both languages. The selector changes the text and number formats, not the currency.
+
+## Where your data lives
+
+All data is stored in the browser's `localStorage` on your device. There is no backend, no account and no network request that sends expenses anywhere. Consequences:
+
+- Clearing the browser data, or using another browser or device, means starting from an empty list.
+- Use "Export CSV" if you want a copy.
+- Records in `localStorage` that do not have the expected shape are ignored, and the app tells you how many were dropped.
+
+## Run it locally
+
+Requires Node.js 20 or later.
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open http://localhost:3000/expense-tracker-ai/ (the site is configured to live under that path, to match GitHub Pages).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Other commands:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+npm run lint    # ESLint
+npm run build   # static export into ./out
+```
 
-## Learn More
+## Stack
 
-To learn more about Next.js, take a look at the following resources:
+Next.js 16 (static export), React 19, TypeScript, Tailwind CSS 4. The app is a single client component, `src/components/ExpenseApp.tsx`, and the EN/ES texts live in `src/lib/i18n.ts`.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Deployment
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+A GitHub Actions workflow (`.github/workflows/deploy.yml`) lints, builds and publishes `./out` to GitHub Pages on every push to `main`. In the repository settings, Pages must use "GitHub Actions" as its source.
 
-## Deploy on Vercel
+## How it was built
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+This project was built with AI assistance (Claude) under the direction and review of the author. The AI wrote and revised code; the author defined the goals, reviewed the result and decided what to keep. A read-only review of the first version found defects (UTC date handling, unvalidated stored data, a misleading "highest month" with no data, a chart that hid older expenses, and leftover template files), and this version fixes them.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Limits
+
+- Demo scale: it is meant for a few hundred records in `localStorage`, not for heavy use.
+- No sync between devices, no backups beyond the CSV export, no multi-user support.
+- Single currency (USD); there is no conversion.
+- The monthly chart draws only the last 6 months. Older expenses count in the totals but not in the bars, and the app says so.
+- No automated tests yet. Quality checks are lint, type-check and the production build.
+- Not financial advice and not an accounting tool.

@@ -15,8 +15,16 @@ const sora = Sora({
 });
 
 export const metadata: Metadata = {
-  title: "Expense Tracker",
-  description: "A modern expense tracking experience built with Next.js.",
+  title: "Expense Tracker | MyRiskExp",
+  description:
+    "Bilingual (EN/ES) personal expense tracker. Data stays in your browser. Engineering project by MyRiskExp, built with AI assistance under human review.",
+  authors: [{ name: "David Medina Gutiérrez", url: "https://github.com/myriskexp" }],
+  openGraph: {
+    title: "Expense Tracker | MyRiskExp",
+    description:
+      "Bilingual (EN/ES) expense tracker that keeps all data in your browser.",
+    type: "website",
+  },
 };
 
 export default function RootLayout({

@@ -1,14 +1,9 @@
-﻿"use client";
+"use client";
 
+import Image from "next/image";
 import { FormEvent, useEffect, useMemo, useState } from "react";
-
-type Category =
-  | "Food"
-  | "Transportation"
-  | "Entertainment"
-  | "Shopping"
-  | "Bills"
-  | "Other";
+import logo from "@/assets/myriskexp-logo.png";
+import { Category, DICT, LANG_STORAGE_KEY, Lang } from "@/lib/i18n";
 
 type Expense = {
   id: string;
@@ -27,8 +22,6 @@ type FormState = {
   description: string;
 };
 
-type FormErrors = Partial<Record<keyof FormState, string>>;
-
 type FilterState = {
   search: string;
   category: "All" | Category;
@@ -46,38 +39,71 @@ const CATEGORIES: Category[] = [
   "Other",
 ];
 
-const currencyFormatter = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-  maximumFractionDigits: 2,
-});
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-const dateFormatter = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-});
+// Local calendar date (not UTC), so the evening in Bogota is still "today".
+const toLocalDateString = (date: Date) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(
+    date.getDate()
+  ).padStart(2, "0")}`;
 
-const monthFormatter = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  year: "2-digit",
-});
-
-const getTodayString = () => new Date().toISOString().slice(0, 10);
-
-const formatAmount = (amount: number) => currencyFormatter.format(amount);
+const getTodayString = () => toLocalDateString(new Date());
 
 const safeDate = (dateString: string) => new Date(`${dateString}T00:00:00`);
 
-const monthKeyFromDate = (dateString: string) => {
-  const date = safeDate(dateString);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+const isValidDateString = (value: unknown): value is string => {
+  if (typeof value !== "string" || !DATE_PATTERN.test(value)) return false;
+  const date = safeDate(value);
+  return !Number.isNaN(date.getTime()) && toLocalDateString(date) === value;
 };
 
-const getMonthLabel = (monthKey: string) => {
-  const [year, month] = monthKey.split("-").map(Number);
-  return monthFormatter.format(new Date(year, month - 1, 1));
+const isCategory = (value: unknown): value is Category =>
+  typeof value === "string" && (CATEGORIES as string[]).includes(value);
+
+// Keeps only records with the exact shape and types the app relies on.
+const parseStoredExpenses = (raw: unknown) => {
+  if (!Array.isArray(raw)) return { valid: [] as Expense[], dropped: 1 };
+  const seen = new Set<string>();
+  const valid: Expense[] = [];
+  let dropped = 0;
+  for (const item of raw) {
+    const record = item as Record<string, unknown> | null;
+    const ok =
+      record !== null &&
+      typeof record === "object" &&
+      typeof record.id === "string" &&
+      record.id.length > 0 &&
+      !seen.has(record.id) &&
+      isValidDateString(record.date) &&
+      typeof record.amount === "number" &&
+      Number.isFinite(record.amount) &&
+      record.amount > 0 &&
+      isCategory(record.category) &&
+      typeof record.description === "string" &&
+      record.description.trim().length > 0 &&
+      typeof record.createdAt === "string" &&
+      (record.updatedAt === undefined || typeof record.updatedAt === "string");
+    if (!ok) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(record.id as string);
+    valid.push({
+      id: record.id as string,
+      date: record.date as string,
+      amount: record.amount as number,
+      category: record.category as Category,
+      description: record.description as string,
+      createdAt: record.createdAt as string,
+      ...(typeof record.updatedAt === "string"
+        ? { updatedAt: record.updatedAt }
+        : {}),
+    });
+  }
+  return { valid, dropped };
 };
+
+const monthKeyFromDate = (dateString: string) => dateString.slice(0, 7);
 
 const generateId = () => {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -86,8 +112,7 @@ const generateId = () => {
   return `exp-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 };
 
-const buildCsv = (expenses: Expense[]) => {
-  const header = ["Date", "Amount", "Category", "Description"].join(",");
+const buildCsv = (expenses: Expense[], header: string[]) => {
   const rows = expenses.map((expense) => {
     const escapedDescription = expense.description.replace(/"/g, '""');
     return [
@@ -97,25 +122,32 @@ const buildCsv = (expenses: Expense[]) => {
       `"${escapedDescription}"`,
     ].join(",");
   });
-  return [header, ...rows].join("\n");
+  return [header.join(","), ...rows].join("\n");
 };
 
 export default function ExpenseApp() {
+  const [lang, setLang] = useState<Lang>("en");
+  const t = DICT[lang];
+
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [loading, setLoading] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
+  const [droppedCount, setDroppedCount] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
   const [form, setForm] = useState<FormState>({
-    date: getTodayString(),
+    date: "",
     amount: "",
     category: "Food",
     description: "",
   });
-  const [formErrors, setFormErrors] = useState<FormErrors>({});
+  // Error keys are stored so messages follow the selected language.
+  const [errorKeys, setErrorKeys] = useState<
+    Partial<Record<keyof FormState, "date" | "amount" | "positive" | "description">>
+  >({});
 
   const [filters, setFilters] = useState<FilterState>({
     search: "",
@@ -124,28 +156,80 @@ export default function ExpenseApp() {
     endDate: "",
   });
 
+  const currencyFormatter = useMemo(
+    () =>
+      new Intl.NumberFormat(t.locale, {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 2,
+      }),
+    [t.locale]
+  );
+  const dateFormatter = useMemo(
+    () =>
+      new Intl.DateTimeFormat(t.locale, {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      }),
+    [t.locale]
+  );
+  const monthFormatter = useMemo(
+    () =>
+      new Intl.DateTimeFormat(t.locale, { month: "short", year: "2-digit" }),
+    [t.locale]
+  );
+
+  const formatAmount = (amount: number) => currencyFormatter.format(amount);
+  const getMonthLabel = (monthKey: string) => {
+    const [year, month] = monthKey.split("-").map(Number);
+    return monthFormatter.format(new Date(year, month - 1, 1));
+  };
+
   useEffect(() => {
+    // Browser-only storage is read after mount so server and client markup match.
+    setForm((prev) => ({ ...prev, date: getTodayString() }));
+    try {
+      const savedLang = localStorage.getItem(LANG_STORAGE_KEY);
+      if (savedLang === "en" || savedLang === "es") setLang(savedLang);
+    } catch {
+      // Language preference is optional.
+    }
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
-        const parsed = JSON.parse(saved) as Expense[];
-        setExpenses(parsed);
+        const { valid, dropped } = parseStoredExpenses(JSON.parse(saved));
+        setExpenses(valid);
+        setDroppedCount(dropped);
       }
-    } catch (error) {
-      setStorageError("We could not load your saved expenses.");
+    } catch {
+      setStorageError("load");
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
+  useEffect(() => {
     if (loading) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(expenses));
-    } catch (error) {
-      setStorageError("We could not save your latest changes.");
+    } catch {
+      setStorageError("save");
     }
   }, [expenses, loading]);
+
+  const changeLang = (next: Lang) => {
+    setLang(next);
+    try {
+      localStorage.setItem(LANG_STORAGE_KEY, next);
+    } catch {
+      // Language preference is optional.
+    }
+  };
 
   const resetForm = () => {
     setForm({
@@ -155,26 +239,37 @@ export default function ExpenseApp() {
       description: "",
     });
     setEditingId(null);
-    setFormErrors({});
+    setErrorKeys({});
   };
 
   const validateForm = () => {
-    const errors: FormErrors = {};
-    if (!form.date) {
-      errors.date = "Select a date.";
+    const keys: typeof errorKeys = {};
+    if (!isValidDateString(form.date)) {
+      keys.date = "date";
     }
     const amount = Number(form.amount);
-    if (!form.amount || Number.isNaN(amount)) {
-      errors.amount = "Enter a valid amount.";
+    if (!form.amount || !Number.isFinite(amount)) {
+      keys.amount = "amount";
     } else if (amount <= 0) {
-      errors.amount = "Amount must be greater than 0.";
+      keys.amount = "positive";
     }
     if (!form.description.trim()) {
-      errors.description = "Add a short description.";
+      keys.description = "description";
     }
-    setFormErrors(errors);
-    return Object.keys(errors).length === 0;
+    setErrorKeys(keys);
+    return Object.keys(keys).length === 0;
   };
+
+  const errorText = (field: keyof FormState) => {
+    const key = errorKeys[field];
+    if (!key) return undefined;
+    if (key === "date") return t.errSelectDate;
+    if (key === "amount") return t.errValidAmount;
+    if (key === "positive") return t.errAmountPositive;
+    return t.errDescription;
+  };
+  const hasError = (field: keyof FormState) =>
+    Boolean(errorKeys[field]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -225,13 +320,13 @@ export default function ExpenseApp() {
       category: expense.category,
       description: expense.description,
     });
-    setFormErrors({});
+    setErrorKeys({});
   };
 
   const handleDelete = (expenseId: string) => {
     const expense = expenses.find((item) => item.id === expenseId);
     if (!expense) return;
-    if (!window.confirm(`Delete "${expense.description}"?`)) return;
+    if (!window.confirm(t.confirmDelete(expense.description))) return;
     setDeletingId(expenseId);
     setExpenses((prev) => prev.filter((item) => item.id !== expenseId));
     setDeletingId(null);
@@ -240,12 +335,12 @@ export default function ExpenseApp() {
   const handleExport = () => {
     if (!expenses.length) return;
     setExporting(true);
-    const csv = buildCsv(expenses);
+    const csv = buildCsv(expenses, t.csvHeader);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `expenses-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `expenses-${getTodayString()}.csv`;
     link.click();
     URL.revokeObjectURL(url);
     setExporting(false);
@@ -258,7 +353,8 @@ export default function ExpenseApp() {
       list = list.filter(
         (expense) =>
           expense.description.toLowerCase().includes(term) ||
-          expense.category.toLowerCase().includes(term)
+          expense.category.toLowerCase().includes(term) ||
+          DICT[lang].categories[expense.category].toLowerCase().includes(term)
       );
     }
     if (filters.category !== "All") {
@@ -276,14 +372,14 @@ export default function ExpenseApp() {
       (a, b) => safeDate(b.date).getTime() - safeDate(a.date).getTime()
     );
     return list;
-  }, [expenses, filters]);
+  }, [expenses, filters, lang]);
 
   const totalSpend = useMemo(
     () => expenses.reduce((sum, item) => sum + item.amount, 0),
     [expenses]
   );
 
-  const currentMonthKey = monthKeyFromDate(getTodayString());
+  const currentMonthKey = monthKeyFromDate(toLocalDateString(new Date()));
   const currentMonthSpend = useMemo(
     () =>
       expenses
@@ -307,46 +403,101 @@ export default function ExpenseApp() {
   }, [expenses]);
 
   const topCategories = useMemo(() => {
-    return Object.entries(categoryTotals)
+    return (Object.entries(categoryTotals) as [Category, number][])
+      .filter(([, value]) => value > 0)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 3);
   }, [categoryTotals]);
 
-  const monthlyTotals = useMemo(() => {
+  const monthlyWindow = useMemo(() => {
     const months: string[] = [];
     const now = new Date();
     for (let i = 5; i >= 0; i -= 1) {
       const date = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      months.push(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`);
+      months.push(
+        `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`
+      );
     }
     const totals = months.map((monthKey) => ({
       key: monthKey,
-      label: getMonthLabel(monthKey),
       value: expenses
         .filter((item) => monthKeyFromDate(item.date) === monthKey)
         .reduce((sum, item) => sum + item.amount, 0),
     }));
-    return totals;
+    const outside = expenses.filter(
+      (item) => !months.includes(monthKeyFromDate(item.date))
+    ).length;
+    return { totals, outside };
   }, [expenses]);
 
+  const monthlyTotals = monthlyWindow.totals;
   const maxCategoryValue = Math.max(...Object.values(categoryTotals), 1);
   const maxMonthlyValue = Math.max(...monthlyTotals.map((item) => item.value), 1);
+  const topMonth = monthlyTotals.reduce((top, current) =>
+    current.value > top.value ? current : top
+  );
+
+  const storageMessage =
+    storageError === "load"
+      ? t.loadError
+      : storageError === "save"
+        ? t.saveError
+        : null;
+
+  const cardClass =
+    "rounded-3xl border border-white/60 bg-white/80 p-6 shadow-[0_18px_40px_rgba(15,23,42,0.08)] backdrop-blur";
 
   return (
-    <div className="min-h-screen px-6 pb-20 pt-12 text-slate-900">
+    <div className="min-h-screen px-4 pb-20 pt-8 text-slate-900 sm:px-6 sm:pt-12">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-10">
-        <header className="flex flex-col gap-6 rounded-3xl border border-white/60 bg-white/70 p-8 shadow-[0_20px_60px_rgba(15,23,42,0.12)] backdrop-blur">
+        <header className="flex flex-col gap-6 rounded-3xl border border-white/60 bg-white/70 p-5 shadow-[0_20px_60px_rgba(15,23,42,0.12)] backdrop-blur sm:p-8">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <a
+              href="https://github.com/myriskexp"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center"
+            >
+              <Image
+                src={logo}
+                alt="MyRiskExp"
+                className="h-12 w-auto"
+                height={48}
+                priority
+              />
+            </a>
+            <div
+              role="group"
+              aria-label={t.languageLabel}
+              className="inline-flex rounded-full border border-slate-200 bg-white p-1 text-xs font-semibold"
+            >
+              {(["en", "es"] as Lang[]).map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => changeLang(code)}
+                  aria-pressed={lang === code}
+                  className={`rounded-full px-3 py-1.5 transition ${
+                    lang === code
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {code.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
             <div className="space-y-2">
               <p className="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500">
-                Expense Tracker
+                {t.appName}
               </p>
               <h1 className="font-display text-3xl font-semibold text-slate-900 sm:text-4xl">
-                Take control of your spending with clarity.
+                {t.tagline}
               </h1>
-              <p className="max-w-2xl text-base text-slate-600">
-                Track expenses, spot trends, and keep your budget on course. All data lives locally in your browser for this demo.
-              </p>
+              <p className="max-w-2xl text-base text-slate-600">{t.intro}</p>
+              <p className="text-sm font-medium text-slate-500">{t.currencyNote}</p>
             </div>
             <div className="flex flex-wrap gap-3">
               <button
@@ -355,30 +506,32 @@ export default function ExpenseApp() {
                 disabled={exporting || !expenses.length}
                 className="inline-flex items-center justify-center rounded-full border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {exporting ? "Exporting..." : "Export CSV"}
+                {exporting ? t.exporting : t.exportCsv}
               </button>
               <button
                 type="button"
                 onClick={resetForm}
                 className="inline-flex items-center justify-center rounded-full bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-slate-800"
               >
-                {editingId ? "Cancel edit" : "New expense"}
+                {editingId ? t.cancelEdit : t.newExpense}
               </button>
             </div>
           </div>
           <div className="grid gap-4 md:grid-cols-3">
             <div className="rounded-2xl border border-slate-100 bg-white px-4 py-3">
               <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
-                Total spending
+                {t.totalSpending}
               </p>
               <p className="mt-2 text-2xl font-semibold text-slate-900">
                 {formatAmount(totalSpend)}
               </p>
-              <p className="text-sm text-slate-500">Across {expenses.length} expenses</p>
+              <p className="text-sm text-slate-500">
+                {t.acrossExpenses(expenses.length)}
+              </p>
             </div>
             <div className="rounded-2xl border border-slate-100 bg-white px-4 py-3">
               <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
-                This month
+                {t.thisMonth}
               </p>
               <p className="mt-2 text-2xl font-semibold text-slate-900">
                 {formatAmount(currentMonthSpend)}
@@ -387,44 +540,49 @@ export default function ExpenseApp() {
             </div>
             <div className="rounded-2xl border border-slate-100 bg-white px-4 py-3">
               <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
-                Top category
+                {t.topCategory}
               </p>
               <p className="mt-2 text-2xl font-semibold text-slate-900">
-                {topCategories[0]?.[0] ?? "No data"}
+                {topCategories[0] ? t.categories[topCategories[0][0]] : t.noData}
               </p>
               <p className="text-sm text-slate-500">
-                {topCategories[0] ? formatAmount(topCategories[0][1]) : "Add expenses to see insights."}
+                {topCategories[0] ? formatAmount(topCategories[0][1]) : t.addToSeeInsights}
               </p>
             </div>
           </div>
         </header>
 
-        {storageError && (
+        {storageMessage && (
           <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-            {storageError}
+            {storageMessage}
+          </div>
+        )}
+        {droppedCount > 0 && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            {t.droppedRecords(droppedCount)}
           </div>
         )}
 
         <section className="grid gap-6 lg:grid-cols-[1.1fr_0.9fr]">
           <div className="space-y-6">
-            <div className="rounded-3xl border border-white/60 bg-white/80 p-6 shadow-[0_18px_40px_rgba(15,23,42,0.08)] backdrop-blur">
+            <div className={cardClass}>
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <h2 className="font-display text-xl font-semibold text-slate-900">Add an expense</h2>
+                  <h2 className="font-display text-xl font-semibold text-slate-900">{t.addExpenseTitle}</h2>
                   <p className="text-sm text-slate-500">
-                    {editingId ? "Update the selected expense." : "Log a new purchase or bill."}
+                    {editingId ? t.editHint : t.addHint}
                   </p>
                 </div>
                 {editingId && (
                   <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold uppercase tracking-[0.2em] text-amber-700">
-                    Editing
+                    {t.editing}
                   </span>
                 )}
               </div>
               <form className="mt-6 grid gap-4" onSubmit={handleSubmit}>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <label className="flex flex-col gap-1 text-sm font-medium text-slate-700">
-                    Date
+                    {t.date}
                     <input
                       type="date"
                       value={form.date}
@@ -432,15 +590,15 @@ export default function ExpenseApp() {
                         setForm((prev) => ({ ...prev, date: event.target.value }))
                       }
                       className={`rounded-xl border px-3 py-2 text-sm shadow-sm outline-none transition focus:border-slate-400 ${
-                        formErrors.date ? "border-rose-400" : "border-slate-200"
+                        hasError("date") ? "border-rose-400" : "border-slate-200"
                       }`}
                     />
-                    {formErrors.date && (
-                      <span className="text-xs text-rose-500">{formErrors.date}</span>
+                    {errorText("date") && (
+                      <span className="text-xs text-rose-500">{errorText("date")}</span>
                     )}
                   </label>
                   <label className="flex flex-col gap-1 text-sm font-medium text-slate-700">
-                    Amount
+                    {t.amount}
                     <input
                       type="number"
                       inputMode="decimal"
@@ -450,18 +608,18 @@ export default function ExpenseApp() {
                         setForm((prev) => ({ ...prev, amount: event.target.value }))
                       }
                       className={`rounded-xl border px-3 py-2 text-sm shadow-sm outline-none transition focus:border-slate-400 ${
-                        formErrors.amount ? "border-rose-400" : "border-slate-200"
+                        hasError("amount") ? "border-rose-400" : "border-slate-200"
                       }`}
                     />
-                    {formErrors.amount && (
-                      <span className="text-xs text-rose-500">{formErrors.amount}</span>
+                    {errorText("amount") && (
+                      <span className="text-xs text-rose-500">{errorText("amount")}</span>
                     )}
                   </label>
                 </div>
 
                 <div className="grid gap-4 sm:grid-cols-2">
                   <label className="flex flex-col gap-1 text-sm font-medium text-slate-700">
-                    Category
+                    {t.category}
                     <select
                       value={form.category}
                       onChange={(event) =>
@@ -474,16 +632,16 @@ export default function ExpenseApp() {
                     >
                       {CATEGORIES.map((category) => (
                         <option key={category} value={category}>
-                          {category}
+                          {t.categories[category]}
                         </option>
                       ))}
                     </select>
                   </label>
                   <label className="flex flex-col gap-1 text-sm font-medium text-slate-700">
-                    Description
+                    {t.description}
                     <input
                       type="text"
-                      placeholder="Groceries, rideshare, streaming..."
+                      placeholder={t.descriptionPlaceholder}
                       value={form.description}
                       onChange={(event) =>
                         setForm((prev) => ({
@@ -492,11 +650,11 @@ export default function ExpenseApp() {
                         }))
                       }
                       className={`rounded-xl border px-3 py-2 text-sm shadow-sm outline-none transition focus:border-slate-400 ${
-                        formErrors.description ? "border-rose-400" : "border-slate-200"
+                        hasError("description") ? "border-rose-400" : "border-slate-200"
                       }`}
                     />
-                    {formErrors.description && (
-                      <span className="text-xs text-rose-500">{formErrors.description}</span>
+                    {errorText("description") && (
+                      <span className="text-xs text-rose-500">{errorText("description")}</span>
                     )}
                   </label>
                 </div>
@@ -507,7 +665,7 @@ export default function ExpenseApp() {
                     disabled={saving}
                     className="inline-flex items-center justify-center rounded-full bg-slate-900 px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    {saving ? "Saving..." : editingId ? "Save changes" : "Add expense"}
+                    {saving ? t.saving : editingId ? t.saveChanges : t.addExpense}
                   </button>
                   {editingId && (
                     <button
@@ -515,18 +673,18 @@ export default function ExpenseApp() {
                       onClick={resetForm}
                       className="inline-flex items-center justify-center rounded-full border border-slate-200 px-6 py-2.5 text-sm font-semibold text-slate-700 transition hover:-translate-y-0.5"
                     >
-                      Cancel
+                      {t.cancel}
                     </button>
                   )}
                 </div>
               </form>
             </div>
 
-            <div className="rounded-3xl border border-white/60 bg-white/80 p-6 shadow-[0_18px_40px_rgba(15,23,42,0.08)] backdrop-blur">
+            <div className={cardClass}>
               <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
                 <div>
-                  <h2 className="font-display text-xl font-semibold text-slate-900">Expense list</h2>
-                  <p className="text-sm text-slate-500">Filter and manage all expenses.</p>
+                  <h2 className="font-display text-xl font-semibold text-slate-900">{t.listTitle}</h2>
+                  <p className="text-sm text-slate-500">{t.listHint}</p>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <input
@@ -538,7 +696,7 @@ export default function ExpenseApp() {
                         search: event.target.value,
                       }))
                     }
-                    placeholder="Search description or category"
+                    placeholder={t.searchPlaceholder}
                     className="w-full rounded-full border border-slate-200 px-4 py-2 text-sm outline-none transition focus:border-slate-400 sm:w-64"
                   />
                 </div>
@@ -546,7 +704,7 @@ export default function ExpenseApp() {
 
               <div className="mt-4 grid gap-3 md:grid-cols-4">
                 <label className="flex flex-col gap-1 text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
-                  Category
+                  {t.category}
                   <select
                     value={filters.category}
                     onChange={(event) =>
@@ -557,16 +715,16 @@ export default function ExpenseApp() {
                     }
                     className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700"
                   >
-                    <option value="All">All</option>
+                    <option value="All">{t.all}</option>
                     {CATEGORIES.map((category) => (
                       <option key={category} value={category}>
-                        {category}
+                        {t.categories[category]}
                       </option>
                     ))}
                   </select>
                 </label>
                 <label className="flex flex-col gap-1 text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
-                  Start date
+                  {t.startDate}
                   <input
                     type="date"
                     value={filters.startDate}
@@ -580,7 +738,7 @@ export default function ExpenseApp() {
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
-                  End date
+                  {t.endDate}
                   <input
                     type="date"
                     value={filters.endDate}
@@ -600,7 +758,7 @@ export default function ExpenseApp() {
                   }
                   className="mt-auto inline-flex items-center justify-center rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:-translate-y-0.5"
                 >
-                  Reset filters
+                  {t.resetFilters}
                 </button>
               </div>
 
@@ -618,7 +776,7 @@ export default function ExpenseApp() {
 
                 {!loading && filteredExpenses.length === 0 && (
                   <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-6 py-8 text-center text-sm text-slate-500">
-                    No expenses match these filters. Try adjusting the date range or category.
+                    {t.emptyList}
                   </div>
                 )}
 
@@ -629,12 +787,12 @@ export default function ExpenseApp() {
                       className="flex flex-col gap-4 rounded-2xl border border-slate-100 bg-white px-5 py-4 shadow-sm transition hover:-translate-y-0.5"
                     >
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                        <div>
-                          <p className="text-sm font-semibold text-slate-900">
+                        <div className="min-w-0">
+                          <p className="break-words text-sm font-semibold text-slate-900">
                             {expense.description}
                           </p>
                           <p className="text-xs text-slate-500">
-                            {dateFormatter.format(safeDate(expense.date))} · {expense.category}
+                            {dateFormatter.format(safeDate(expense.date))} · {t.categories[expense.category]}
                           </p>
                         </div>
                         <div className="text-lg font-semibold text-slate-900">
@@ -647,7 +805,7 @@ export default function ExpenseApp() {
                           onClick={() => handleEdit(expense)}
                           className="rounded-full border border-slate-200 px-4 py-1.5 text-xs font-semibold text-slate-600 transition hover:-translate-y-0.5"
                         >
-                          Edit
+                          {t.edit}
                         </button>
                         <button
                           type="button"
@@ -655,7 +813,7 @@ export default function ExpenseApp() {
                           disabled={deletingId === expense.id}
                           className="rounded-full border border-rose-200 px-4 py-1.5 text-xs font-semibold text-rose-600 transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-60"
                         >
-                          {deletingId === expense.id ? "Deleting..." : "Delete"}
+                          {deletingId === expense.id ? t.deleting : t.del}
                         </button>
                       </div>
                     </div>
@@ -665,32 +823,35 @@ export default function ExpenseApp() {
           </div>
 
           <div className="space-y-6">
-            <div className="rounded-3xl border border-white/60 bg-white/80 p-6 shadow-[0_18px_40px_rgba(15,23,42,0.08)] backdrop-blur">
-              <h2 className="font-display text-xl font-semibold text-slate-900">Spending by category</h2>
-              <p className="text-sm text-slate-500">A quick look at where your money goes.</p>
+            <div className={cardClass}>
+              <h2 className="font-display text-xl font-semibold text-slate-900">{t.byCategoryTitle}</h2>
+              <p className="text-sm text-slate-500">{t.byCategoryHint}</p>
               <div className="mt-6 space-y-3">
-                {Object.entries(categoryTotals).map(([category, value]) => (
-                  <div key={category} className="space-y-1">
-                    <div className="flex items-center justify-between text-sm text-slate-600">
-                      <span>{category}</span>
-                      <span className="font-semibold text-slate-900">
-                        {formatAmount(value)}
-                      </span>
+                {CATEGORIES.map((category) => {
+                  const value = categoryTotals[category];
+                  return (
+                    <div key={category} className="space-y-1">
+                      <div className="flex items-center justify-between text-sm text-slate-600">
+                        <span>{t.categories[category]}</span>
+                        <span className="font-semibold text-slate-900">
+                          {formatAmount(value)}
+                        </span>
+                      </div>
+                      <div className="h-2 overflow-hidden rounded-full bg-slate-100">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-slate-900 via-slate-700 to-slate-500"
+                          style={{ width: `${(value / maxCategoryValue) * 100}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="h-2 overflow-hidden rounded-full bg-slate-100">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-slate-900 via-slate-700 to-slate-500"
-                        style={{ width: `${(value / maxCategoryValue) * 100}%` }}
-                      />
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
-            <div className="rounded-3xl border border-white/60 bg-white/80 p-6 shadow-[0_18px_40px_rgba(15,23,42,0.08)] backdrop-blur">
-              <h2 className="font-display text-xl font-semibold text-slate-900">Last 6 months</h2>
-              <p className="text-sm text-slate-500">Monthly spending trend.</p>
+            <div className={cardClass}>
+              <h2 className="font-display text-xl font-semibold text-slate-900">{t.lastSixTitle}</h2>
+              <p className="text-sm text-slate-500">{t.lastSixHint}</p>
               <div className="mt-6 flex items-end gap-3">
                 {monthlyTotals.map((month) => (
                   <div key={month.key} className="flex flex-1 flex-col items-center gap-2">
@@ -701,26 +862,32 @@ export default function ExpenseApp() {
                       />
                     </div>
                     <span className="text-xs font-semibold text-slate-500">
-                      {month.label}
+                      {getMonthLabel(month.key)}
                     </span>
                   </div>
                 ))}
               </div>
               <div className="mt-4 text-sm text-slate-600">
-                Highest month: {getMonthLabel(monthlyTotals.reduce((top, current) => (current.value > top.value ? current : top), monthlyTotals[0]).key)}
+                {t.highestMonth}:{" "}
+                {topMonth.value > 0 ? getMonthLabel(topMonth.key) : "—"}
               </div>
+              {monthlyWindow.outside > 0 && (
+                <p className="mt-2 text-xs text-slate-500">
+                  {t.outsideWindow(monthlyWindow.outside)}
+                </p>
+              )}
             </div>
 
-            <div className="rounded-3xl border border-white/60 bg-white/80 p-6 shadow-[0_18px_40px_rgba(15,23,42,0.08)] backdrop-blur">
-              <h2 className="font-display text-xl font-semibold text-slate-900">Top categories</h2>
-              <p className="text-sm text-slate-500">Biggest spending buckets right now.</p>
+            <div className={cardClass}>
+              <h2 className="font-display text-xl font-semibold text-slate-900">{t.topCategoriesTitle}</h2>
+              <p className="text-sm text-slate-500">{t.topCategoriesHint}</p>
               <div className="mt-4 space-y-3">
                 {topCategories.map(([category, value]) => (
                   <div
                     key={category}
                     className="flex items-center justify-between rounded-2xl border border-slate-100 bg-white px-4 py-3"
                   >
-                    <span className="text-sm font-semibold text-slate-700">{category}</span>
+                    <span className="text-sm font-semibold text-slate-700">{t.categories[category]}</span>
                     <span className="text-sm font-semibold text-slate-900">
                       {formatAmount(value)}
                     </span>
@@ -728,13 +895,15 @@ export default function ExpenseApp() {
                 ))}
                 {topCategories.length === 0 && (
                   <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-4 py-6 text-center text-sm text-slate-500">
-                    Add expenses to unlock insights.
+                    {t.topCategoriesEmpty}
                   </div>
                 )}
               </div>
             </div>
           </div>
         </section>
+
+        <footer className="text-center text-xs text-slate-500">{t.footer}</footer>
       </div>
     </div>
   );
